@@ -1,4 +1,14 @@
 
+result = agent.invoke({"messages": [{"role": "user", "content": question}]})
+last = result["messages"][-1]                     # obligatoire : le DERNIER message
+
+# 1) Le modèle a-t-il fini ?
+if last.response_metadata.get("finish_reason") == "length":
+    raise RuntimeError("Tronqué : augmente max_tokens")
+
+# 2) Réponse = ce qui suit le DERNIER </think> (marche aussi s'il n'y en a pas)
+text = last.text                                  # en v1, c'est une propriété, sans ()
+answer = text.rsplit("</think>", 1)[-1].strip()
 
 def strip_think(text: str) -> str:
     return text.rpartition("</think>")[2].strip()
