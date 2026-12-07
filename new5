@@ -1,4 +1,25 @@
 
+
+
+# pip install json-schema-to-pydantic
+from json_schema_to_pydantic import create_model
+
+res = await session.list_tools()
+output_models = {}
+for tool in res.tools:
+    # SDK v2.x : output_schema / SDK v1.x : outputSchema
+    schema = getattr(tool, "output_schema", None) or getattr(tool, "outputSchema", None)
+    if schema:
+        output_models[tool.name] = create_model(schema)
+
+# Utilisation
+r = await session.call_tool("get_weather", {"city": "Paris"})
+data = getattr(r, "structured_content", None) or r.structuredContent
+obj = output_models["get_weather"].model_validate(data)
+
+
+
+
 result = agent.invoke({"messages": [{"role": "user", "content": question}]})
 last = result["messages"][-1]                     # obligatoire : le DERNIER message
 
