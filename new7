@@ -1,4 +1,40 @@
 
+"""SSE natif FastAPI : ne streame que les tokens de l'agent appelé dans un nœud d'un graphe LangGraph."""
+from fastapi import FastAPI
+from fastapi.sse import EventSourceResponse, ServerSentEvent
+
+
+def _vient_de_l_agent(part: dict, noeud: str) -> bool:
+    """Modèle principal de l'agent : ni ses outils, ni ses sous-agents, ni les autres nœuds du graphe."""
+    ns, meta = part["ns"], part["data"][1]
+    return len(ns) == 1 and ns[0].startswith(f"{noeud}:") and meta.get("langgraph_node") == "model"
+
+
+async def evenements(graph, entree: dict, noeud: str = "agent"):
+    async for part in graph.astream(entree, stream_mode=["messages", "updates"], subgraphs=True, version="v2"):
+        if part["type"] == "updates" and part["ns"] == () and noeud in part["data"]:
+            yield ServerSentEvent(event="final", data=part["data"][noeud])  # sortie formatée par ton nœud
+        elif part["type"] == "messages" and _vient_de_l_agent(part, noeud):
+            chunk = part["data"][0]
+            for tc in getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None) or []:
+                if tc.get("name"):
+                    yield ServerSentEvent(event="outil", data={"nom": tc["name"], "args": tc.get("args")})
+            if chunk.text:
+                yield ServerSentEvent(event="token", data=str(chunk.text))
+    yield ServerSentEvent(event="fin", data={})  # sans data, le navigateur ignore l'événement
+
+
+def creer_app(graph, noeud: str = "agent") -> FastAPI:
+    app = FastAPI()
+
+    @app.post("/chat", response_class=EventSourceResponse)
+    async def chat(entree: dict):  # corps JSON = entrée de ton graphe, ex. {"question": "..."}
+        async for evt in evenements(graph, entree, noeud):
+            yield evt
+
+    return app
+
+
 
 """Agent vLLM + MCP : recherche confiée à un sous-agent, code exécuté dans Docker. Uniquement des briques natives."""
 from pathlib import Path
