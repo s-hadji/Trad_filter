@@ -1,0 +1,141 @@
+"""Agent vLLM + MCP de recherche qui ne garde en contexte que l'utile, avec une sandbox Docker pour le code."""
+import re
+import shlex
+import subprocess
+import uuid
+
+from deepagents import create_deep_agent
+from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
+from deepagents.backends.sandbox import BaseSandbox
+from deepagents.middleware.filesystem import FilesystemMiddleware
+from langchain.agents.middleware import AgentMiddleware
+from langchain.messages import HumanMessage, ToolMessage
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_openai import ChatOpenAI
+
+PROMPT_FILTRE = """Objectif de l'utilisateur : {question}
+Requête lancée : {requete}
+
+Résultats de la recherche :
+{resultats}
+
+Si aucun passage n'aide à atteindre l'objectif, réponds exactement : RIEN
+Sinon, recopie MOT POUR MOT les passages utiles (3 au maximum), chacun précédé de sa source. N'ajoute rien d'autre."""
+
+
+def _texte(content) -> str:
+    """Contenu d'un ToolMessage (str ou liste de blocs MCP) en texte."""
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in content)
+
+
+def _question(state) -> str:
+    return next(str(m.text) for m in reversed(state["messages"]) if isinstance(m, HumanMessage))
+
+
+def _note(extrait: str, requete: dict, chemin: str) -> str:
+    if extrait.strip().upper().startswith("RIEN"):
+        return f"Recherche {requete} : rien d'utile. (brut : {chemin})"
+    return f"Recherche {requete} : passages utiles :\n{extrait}\n(brut complet : read_file('{chemin}'))"
+
+
+class CompresseurRecherche(AgentMiddleware):
+    """Remplace chaque résultat de recherche par ses seuls passages utiles ; le brut est rangé dans un fichier."""
+
+    def __init__(self, filtre: ChatOpenAI, outils: set[str], dossier: str = "/raw", min_chars: int = 1500):
+        super().__init__()
+        self.filtre, self.outils, self.dossier, self.min_chars = filtre, outils, dossier, min_chars
+        self.backend = None
+
+    def bind_backend(self, backend) -> None:  # appelé par create_deep_agent
+        self.backend = backend
+
+    async def awrap_tool_call(self, request, handler):
+        msg = await handler(request)
+        if not (isinstance(msg, ToolMessage) and msg.name in self.outils and msg.status != "error"):
+            return msg
+        brut = _texte(msg.content)
+        if len(brut) < self.min_chars:  # trop court pour valoir un appel LLM
+            return msg
+        nom_fichier = re.sub(r"[^\w-]", "_", msg.tool_call_id)
+        chemin = f"{self.dossier}/{nom_fichier}.md"
+        ecrit = await self.backend.awrite(chemin, brut)
+        if ecrit.error:
+            raise RuntimeError(f"Écriture du brut impossible ({chemin}) : {ecrit.error}")
+        prompt = PROMPT_FILTRE.format(question=_question(request.state), requete=request.tool_call["args"], resultats=brut)
+        extrait = str((await self.filtre.ainvoke(prompt)).text)
+        return msg.model_copy(update={"content": _note(extrait, request.tool_call["args"], chemin)})
+
+
+class DockerSandbox(BaseSandbox):
+    """Conteneur jetable : pas de réseau, 1 CPU, 1 Go de RAM, aucun privilège."""
+
+    def __init__(self, image: str = "python:3.12-slim", timeout: int = 120):
+        self._nom, self._timeout = f"agent-sbx-{uuid.uuid4().hex[:8]}", timeout
+        subprocess.run(
+            ["docker", "run", "-d", "--rm", "--name", self._nom, "-w", "/workspace",
+             "--network", "none", "--memory", "1g", "--cpus", "1", "--pids-limit", "256",
+             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", image, "sleep", "infinity"],
+            check=True, capture_output=True,
+        )
+
+    @property
+    def id(self) -> str:
+        return self._nom
+
+    def _exec(self, *cmd: str, stdin: bytes = b"", timeout: int | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["docker", "exec", "-i", self._nom, *cmd], input=stdin, capture_output=True, timeout=timeout)
+
+    def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        try:
+            p = self._exec("sh", "-c", command, timeout=timeout or self._timeout)
+        except subprocess.TimeoutExpired:
+            return ExecuteResponse(output=f"Timeout après {timeout or self._timeout}s", exit_code=124)
+        return ExecuteResponse(output=(p.stdout + p.stderr).decode(errors="replace"), exit_code=p.returncode)
+
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        return [FileUploadResponse(path=chemin, error=self._ecrire(chemin, data)) for chemin, data in files]
+
+    def _ecrire(self, chemin: str, data: bytes) -> str | None:
+        q = shlex.quote(chemin)
+        p = self._exec("sh", "-c", f'mkdir -p "$(dirname {q})" && cat > {q}', stdin=data)
+        return (p.stderr.decode(errors="replace")[:200] or "write_failed") if p.returncode else None
+
+    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        return [self._lire(chemin) for chemin in paths]
+
+    def _lire(self, chemin: str) -> FileDownloadResponse:
+        p = self._exec("cat", chemin)
+        if p.returncode:
+            return FileDownloadResponse(path=chemin, error="file_not_found")
+        return FileDownloadResponse(path=chemin, content=p.stdout)
+
+    def fermer(self) -> None:
+        subprocess.run(["docker", "rm", "-f", self._nom], capture_output=True)
+
+
+SYSTEM_PROMPT = """Tu réponds à partir de la recherche documentaire.
+Chaque résultat de recherche ne contient que les passages jugés utiles ; le brut complet est dans le fichier indiqué.
+Relis un brut (read_file, grep) seulement si un passage semble incomplet.
+Pour calculer ou analyser des données, écris un script et lance-le avec execute."""
+
+
+async def construire_agent(mcp_config: dict, vllm_url: str, modele: str, max_model_len: int, outils_recherche: set[str]):
+    """Renvoie (agent, sandbox). Appeler l'agent avec `await agent.ainvoke(...)` (les outils MCP sont async)."""
+    llm = ChatOpenAI(model=modele, base_url=vllm_url, api_key="EMPTY", timeout=300, max_retries=0,
+                     profile={"max_input_tokens": max_model_len - 2048})  # sinon le résumé auto ne se déclenche qu'à 170k tokens
+    filtre = ChatOpenAI(model=modele, base_url=vllm_url, api_key="EMPTY", temperature=0, max_tokens=600)
+    outils = await MultiServerMCPClient(mcp_config).get_tools()
+    sandbox = DockerSandbox()
+    agent = create_deep_agent(
+        model=llm,
+        tools=outils,
+        system_prompt=SYSTEM_PROMPT,
+        backend=sandbox,
+        middleware=[
+            CompresseurRecherche(filtre, outils=outils_recherche),
+            FilesystemMiddleware(backend=sandbox, tool_token_limit_before_evict=3000),  # filet pour les autres outils
+        ],
+    )
+    return agent, sandbox
