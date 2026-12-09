@@ -1,0 +1,69 @@
+
+
+"""Agent vLLM + MCP : recherche confiée à un sous-agent, code exécuté dans Docker. Uniquement des briques natives."""
+from pathlib import Path
+
+from deepagents import create_deep_agent
+from deepagents.backends import FilesystemBackend
+from langchain.agents.middleware import (
+    ClearToolUsesEdit,
+    ContextEditingMiddleware,
+    DockerExecutionPolicy,
+    ShellToolMiddleware,
+    ToolCallLimitMiddleware,
+)
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_openai import ChatOpenAI
+
+PROMPT_CHERCHEUR = """Tu cherches dans la base documentaire pour répondre à la demande.
+Après CHAQUE recherche, écris ta note avant de lancer la suivante :
+- "<requête> : rien d'utile"
+- "<requête> : « <passage recopié mot pour mot> » [source]"
+Les anciens résultats bruts peuvent être effacés : seules tes notes restent.
+Ta réponse finale est la liste de tes notes, sans résumé ni commentaire."""
+
+PROMPT_PRINCIPAL = """Pour toute recherche documentaire, délègue au sous-agent « chercheur » avec l'outil task.
+Ses notes citent leurs sources : relance-le avec une demande plus précise si un passage semble incomplet.
+Pour calculer ou analyser des données, écris un script avec write_file et lance-le avec l'outil shell."""
+
+
+async def construire_agent(
+    mcp_config: dict,
+    vllm_url: str,
+    modele: str,
+    max_model_len: int,
+    workspace: str = "/srv/agent/workspace",
+    image: str = "python:3.12-slim",
+):
+    """Appeler l'agent avec `await agent.ainvoke(...)` : les outils MCP sont async."""
+    Path(workspace).mkdir(parents=True, exist_ok=True)  # doit exister pour être monté dans le conteneur
+    llm = ChatOpenAI(
+        model=modele, base_url=vllm_url, api_key="EMPTY", timeout=300, max_retries=0,
+        profile={"max_input_tokens": max_model_len - 2048},  # sinon le résumé auto attend 170k tokens
+    )
+    chercheur = {
+        "name": "chercheur",
+        "description": "Cherche dans la base documentaire. Renvoie, par recherche, soit « rien d'utile », "
+                       "soit les passages utiles mot pour mot avec leur source.",
+        "system_prompt": PROMPT_CHERCHEUR,
+        "tools": await MultiServerMCPClient(mcp_config).get_tools(),
+        "middleware": [
+            ContextEditingMiddleware(edits=[ClearToolUsesEdit(trigger=max_model_len // 3, keep=2)]),
+            ToolCallLimitMiddleware(run_limit=6),
+        ],
+    }
+    return create_deep_agent(
+        model=llm,
+        tools=[],
+        system_prompt=PROMPT_PRINCIPAL,
+        subagents=[chercheur],
+        backend=FilesystemBackend(root_dir=workspace, virtual_mode=True),
+        middleware=[
+            ShellToolMiddleware(
+                workspace_root=workspace,
+                execution_policy=DockerExecutionPolicy(
+                    image=image, network_enabled=False, memory_bytes=1_000_000_000, cpus="1"
+                ),
+            )
+        ],
+    )
