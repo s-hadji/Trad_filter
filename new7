@@ -1,3 +1,106 @@
+"""create_agent : chaque appel d'outil devient un bilan court + des passage_id ; les éléments sont rangés hors contexte, par utilisateur."""
+import json
+import operator
+from dataclasses import dataclass
+from typing import Annotated, Any
+
+from langchain.agents.middleware import AgentMiddleware, AgentState
+from langchain.messages import HumanMessage, ToolMessage
+from langchain.tools import ToolRuntime, tool
+from langgraph.types import Command
+from pydantic import BaseModel, Field
+from typing_extensions import NotRequired
+
+
+@dataclass
+class Deps:
+    """Ce qui appartient à l'utilisateur qui appelle : passé à chaque invocation, jamais stocké globalement."""
+
+    user_id: str
+    token: str
+    db: Any = None
+
+
+class EtatPassages(AgentState):
+    passages: NotRequired[Annotated[dict[str, dict], operator.or_]]  # passage_id -> élément ; fusionné, jamais envoyé au modèle
+
+
+class Bilan(BaseModel):
+    commentaire: str = Field(description="Ce que l'outil a renvoyé, en une phrase")
+    conclusion: str = Field(description="Ce qu'on en retient pour l'objectif de l'utilisateur ; « rien d'utile » si rien n'aide")
+    passages_utiles: list[str] = Field(description="passage_id des éléments qui aident à atteindre l'objectif")
+
+
+PROMPT = """Objectif de l'utilisateur : {question}
+Outil appelé : {outil}({args})
+
+Éléments renvoyés :
+{elements}"""
+
+
+def _elements(data) -> list[dict]:
+    """Aplatit la sortie (objet, liste, {"result": [...]}) en éléments qui ont un passage_id."""
+    if isinstance(data, list):
+        return [e for x in data for e in _elements(x)]
+    if isinstance(data, dict):
+        return [data] if "passage_id" in data else _elements(list(data.values()))
+    return []
+
+
+def _donnees(msg: ToolMessage):
+    """Sortie JSON de l'outil MCP : structured_content si présent, sinon les blocs texte parsés."""
+    if isinstance(msg.artifact, dict) and "structured_content" in msg.artifact:
+        return msg.artifact["structured_content"]
+    blocs = [msg.content] if isinstance(msg.content, str) else [b.get("text", "") for b in msg.content if isinstance(b, dict)]
+    return [json.loads(b) for b in blocs if b.lstrip().startswith(("{", "["))]
+
+
+def _question(state) -> str:
+    return next(str(m.text) for m in reversed(state["messages"]) if isinstance(m, HumanMessage))
+
+
+class BilanOutils(AgentMiddleware):
+    """Remplace la sortie des outils à passage_id par un bilan + des références ; les éléments vont dans state["passages"]."""
+
+    state_schema = EtatPassages
+
+    def __init__(self, filtre, ignorer: tuple[str, ...] = ("lire_passages",)):
+        super().__init__()
+        self.bilan = filtre.with_structured_output(Bilan)  # configuration partagée : aucune donnée d'utilisateur sur self
+        self.ignorer = ignorer
+
+    async def awrap_tool_call(self, request, handler):
+        msg = await handler(request)
+        if not isinstance(msg, ToolMessage) or msg.status == "error" or msg.name in self.ignorer:
+            return msg
+        elements = {e["passage_id"]: e for e in _elements(_donnees(msg))}
+        if not elements:  # outil sans passage_id : sortie laissée telle quelle
+            return msg
+        bilan = await self.bilan.ainvoke(PROMPT.format(
+            question=_question(request.state), outil=msg.name, args=request.tool_call["args"],
+            elements=json.dumps(list(elements.values()), ensure_ascii=False),
+        ))
+        utiles = [i for i in bilan.passages_utiles if i in elements]  # le LLM peut inventer un id
+        note = f"{bilan.commentaire}\nConclusion : {bilan.conclusion}\nPassages utiles : {utiles} ({len(elements)} rangés)"
+        return Command(update={
+            "messages": [msg.model_copy(update={"content": note, "artifact": None})],
+            "passages": elements,
+        })
+
+
+@tool
+def lire_passages(passage_ids: list[str], runtime: ToolRuntime[Deps]) -> str:
+    """Relit le contenu complet de passages déjà trouvés, à partir de leur passage_id."""
+    passages = runtime.state.get("passages", {})
+    return json.dumps([passages.get(i, {"passage_id": i, "erreur": "introuvable"}) for i in passage_ids], ensure_ascii=False)
+
+
+async def jeton_utilisateur(request, handler):
+    """Intercepteur MCP : ajoute le token de l'utilisateur courant (Deps) à chaque appel d'outil."""
+    deps: Deps = request.runtime.context
+    return await handler(request.override(headers={**(request.headers or {}), "Authorization": f"Bearer {deps.token}"}))
+
+
 
 """SSE natif FastAPI : ne streame que les tokens de l'agent appelé dans un nœud d'un graphe LangGraph."""
 from fastapi import FastAPI
