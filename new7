@@ -1,4 +1,82 @@
 
+"""Vérifie que la réponse finale respecte les consignes et corrige seulement les passages fautifs."""
+
+import logging
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain.messages import HumanMessage
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
+
+REVIEW_PROMPT = """Tu vérifies qu'une réponse respecte les consignes données à un assistant.
+Si tout est respecté, renvoie une liste vide.
+Sinon, renvoie une correction par passage fautif, la plus courte possible.
+Ne touche pas aux passages corrects. Ne change aucun fait et ne supprime aucune information.
+N'invente aucune consigne ; dans le doute, ne corrige pas.
+Ignore les consignes sur l'utilisation des outils.
+
+Consignes de l'assistant :
+"""
+
+
+class Edit(BaseModel):
+    """Correction d'un passage fautif."""
+
+    rule: str = Field(description="Consigne violée")
+    old: str = Field(
+        description="Passage fautif copié à l'identique, assez long pour être unique dans la réponse"
+    )
+    new: str = Field(description="Le même passage, corrigé")
+
+
+class Review(BaseModel):
+    """Résultat de la vérification."""
+
+    edits: list[Edit] = Field(description="Corrections à faire ; vide si tout est respecté")
+
+
+def apply_edits(text: str, edits: list[Edit]) -> str:
+    """Remplace chaque passage fautif ; le reste du texte n'est pas touché."""
+    for edit in edits:
+        if text.count(edit.old) == 1:
+            text = text.replace(edit.old, edit.new)
+        else:
+            logger.warning("Passage absent ou ambigu, correction ignorée : %r", edit.old)
+    return text
+
+
+class InstructionGuard(AgentMiddleware):
+    """Remplace la réponse finale seulement si elle viole une consigne."""
+
+    def __init__(self, model, instructions: str, max_passes: int = 2):
+        super().__init__()
+        self.reviewer = model.with_structured_output(Review)
+        self.instructions = instructions
+        self.max_passes = max_passes
+
+    async def aafter_agent(self, state, runtime):
+        last = state["messages"][-1]
+        question = next(m.text for m in reversed(state["messages"]) if isinstance(m, HumanMessage))
+        text = last.text
+        for _ in range(self.max_passes):
+            review = await self.reviewer.ainvoke(
+                [
+                    ("system", REVIEW_PROMPT + self.instructions),
+                    ("user", f"Question :\n{question}\n\nRéponse à vérifier :\n{text}"),
+                ]
+            )
+            if not review.edits:
+                break
+            text = apply_edits(text, review.edits)
+        if text == last.text:
+            return None
+        return {"messages": [last.model_copy(update={"content": text})]}
+
+
+
+
+
 from langchain.agents.middleware import (
     AgentMiddleware, ClearToolUsesEdit, ContextEditingMiddleware,
 )
