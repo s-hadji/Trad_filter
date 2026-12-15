@@ -1,3 +1,26 @@
+
+from langchain.agents.middleware import (
+    AgentMiddleware, ClearToolUsesEdit, ContextEditingMiddleware,
+)
+from langchain.messages import ToolMessage
+
+
+class CapToolResults(AgentMiddleware):
+    """Coupe le milieu d'un résultat d'outil trop long."""
+
+    def __init__(self, max_chars: int = 24_000):  # ≈ 6k tokens
+        super().__init__()
+        self.max_chars = max_chars
+
+    async def awrap_tool_call(self, request, handler):
+        result = await handler(request)
+        if not isinstance(result, ToolMessage) or len(result.text) <= self.max_chars:
+            return result
+        text, half = result.text, self.max_chars // 2
+        content = f"{text[:half]}\n[... coupé : affine ta requête ...]\n{text[-half:]}"
+        return result.model_copy(update={"content": content})
+
+
 """create_agent : chaque appel d'outil devient un bilan court + des passage_id ; les éléments sont rangés hors contexte, par utilisateur."""
 import json
 import operator
