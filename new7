@@ -1,4 +1,35 @@
 
+from fastapi import APIRouter, Depends
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
+
+from app.agent.agentic_graph import graph
+from app.agent.graph_stream import stream_graph
+
+router = APIRouter()
+bearer = HTTPBearer()
+
+
+class ChatRequest(BaseModel):
+    question: str
+    thread_id: str
+    user_id: str
+    bases: list[str] = []
+    mode_agentic: bool = False
+
+
+@router.post("/chat/stream")
+async def chat_stream(
+    body: ChatRequest, auth: HTTPAuthorizationCredentials = Depends(bearer)
+):
+    inputs = {
+        **body.model_dump(exclude={"thread_id"}),
+        "user_token": auth.credentials,
+        "standalone_question": None,  # efface la question reformulée du tour précédent
+    }
+    return stream_graph(graph, inputs, {"configurable": {"thread_id": body.thread_id}})
+
+
 def to_json(obj):
     return obj.model_dump() if hasattr(obj, "model_dump") else str(obj)
 
