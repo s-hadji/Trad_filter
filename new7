@@ -1,5 +1,92 @@
 
 
+"""Streaming SSE d'un graphe LangGraph imbriqué, pour une route FastAPI."""
+
+import asyncio
+import json
+import logging
+
+from fastapi.responses import StreamingResponse
+from langchain.messages import AIMessage, ToolMessage
+
+logger = logging.getLogger(__name__)
+
+# ---------- À ADAPTER
+ANSWER_NODES = {"model", "generate"}  # nœuds dont les tokens sont montrés (agent, RAG)
+FINAL_FIELDS = ("answer", "documents", "warning")  # clés de GraphState envoyées à la fin
+HEARTBEAT_S = 15  # évite qu'un proxy coupe une connexion silencieuse
+# ----------
+
+
+async def graph_events(graph, inputs, config):
+    """Traduit le flux LangGraph en couples (événement, données) pour le front."""
+    final = {}
+    async for path, mode, data in graph.astream(
+        inputs, config, stream_mode=["messages", "updates", "custom"], subgraphs=True
+    ):
+        if mode == "custom":  # tes propres messages, envoyés par get_stream_writer()
+            yield "status", data
+        elif mode == "messages":
+            message, meta = data
+            if meta["langgraph_node"] in ANSWER_NODES and isinstance(message, AIMessage):
+                if message.text:
+                    yield "token", {"text": message.text}
+        elif not path:  # chemin vide = graphe principal : le sous-graphe a fini
+            final = next(iter(data.values())) or {}
+        else:
+            for update in data.values():
+                for message in (update or {}).get("messages", []):
+                    if isinstance(message, ToolMessage):
+                        yield "tool_end", {"id": message.tool_call_id, "status": message.status}
+                    for call in getattr(message, "tool_calls", []):
+                        yield "tool_start", {"id": call["id"], "name": call["name"]}
+    yield "final", {key: final.get(key) for key in FINAL_FIELDS}
+
+
+def stream_graph(graph, inputs, config) -> StreamingResponse:
+    """Réponse FastAPI qui envoie les événements du graphe au format SSE."""
+
+    async def body():
+        queue = asyncio.Queue()
+
+        async def produce():
+            try:
+                async for event, data in graph_events(graph, inputs, config):
+                    queue.put_nowait(sse(event, data))
+            except Exception:  # le statut 200 est déjà parti : l'erreur devient un événement
+                logger.exception("Échec pendant le streaming")
+                queue.put_nowait(sse("error", {"message": "Une erreur est survenue."}))
+            finally:
+                queue.put_nowait(None)
+
+        # Tâche séparée : sinon l'agent continue de tourner quand le client se déconnecte.
+        task = asyncio.create_task(produce())
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(queue.get(), HEARTBEAT_S)
+                except TimeoutError:
+                    yield ": ping\n\n"  # commentaire SSE, ignoré par le front
+                    continue
+                if chunk is None:
+                    return
+                yield chunk
+        finally:
+            task.cancel()
+
+    return StreamingResponse(
+        body(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def sse(event: str, data) -> str:
+    """Met un événement au format Server-Sent Events."""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+
 
 from json_schema_to_pydantic import create_model
 from langchain.messages import AIMessage, ToolMessage
