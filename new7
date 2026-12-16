@@ -1,4 +1,29 @@
 
+
+
+from json_schema_to_pydantic import create_model
+from langchain.messages import AIMessage, ToolMessage
+
+
+def build_output_models(mcp_tools) -> dict:
+    """Un modèle Pydantic par outil MCP qui déclare un schéma de sortie."""
+    schemas = {
+        t.name: getattr(t, "output_schema", None) or getattr(t, "outputSchema", None)
+        for t in mcp_tools
+    }
+    return {name: create_model(schema) for name, schema in schemas.items() if schema}
+
+
+def extract_tool_results(messages, models) -> list[tuple[str, object]]:
+    """Valide le résultat complet de chaque outil, pas le texte destiné au LLM."""
+    names = {c["id"]: c["name"] for m in messages if isinstance(m, AIMessage) for c in m.tool_calls}
+    return [
+        (name, models[name].model_validate(m.artifact["structured_content"]))
+        for m in messages
+        if isinstance(m, ToolMessage) and m.status == "success" and m.artifact
+        if (name := names.get(m.tool_call_id)) in models
+    ]
+
 """Vérifie que la réponse finale respecte les consignes et corrige seulement les passages fautifs."""
 
 import logging
