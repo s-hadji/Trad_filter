@@ -1,4 +1,13 @@
 
+def to_json(obj):
+    return obj.model_dump() if hasattr(obj, "model_dump") else str(obj)
+
+
+def sse(event: str, data) -> str:
+    """Met un événement au format Server-Sent Events."""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=to_json)}\n\n"
+
+
 """Streaming SSE d'un graphe LangGraph imbriqué, pour une route FastAPI."""
 
 import asyncio
